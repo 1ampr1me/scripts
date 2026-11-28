@@ -1,12 +1,985 @@
 local gc = loadstring(game:HttpGet("https://raw.githubusercontent.com/Interception-m/severe-gc-shit/refs/heads/main/sev_gc_shit.lua", true))()
-local UI = loadstring(game:HttpGet("https://raw.githubusercontent.com/1ampr1me/libraries/056da49f13d19b48444b67e409c08b39ae9985be/main-uilib", true))()
 
-local G = _G
-if G.PF_Cleanup then G.PF_Cleanup() end
+type Inst = any
 
-local RunService = game:GetService("RunService")
+type Grid = {
+    buf: buffer,
+    count: number,
+    cells: { [number]: { number } },
+    always: { number },
+    dyn_index: { number },
+    dyn_prim: { number },
+    stamp: buffer,
+}
+
+type State = {
+    ghost_team: string?,
+    phantom_team: string?,
+    lp_team: string?,
+    enemies: { Inst },
+    next_teams: number,
+    next_lp: number,
+    next_enemies: number,
+    grid: Grid,
+    next_parts: number,
+    refresh_cursor: number,
+    ray_id: number,
+    world_state: string,
+    col_major: boolean,
+    blocked: { [Inst]: boolean },
+    next_vis: number,
+    aim_pos: vector?,
+}
+
+type Flags = {
+    Silent: boolean,
+    ShowFov: boolean,
+    FovSize: number,
+    Wallcheck: boolean,
+    Line: boolean,
+    Fly: boolean,
+}
+
+memory.set_write_strength(0.0001)
+
+local CONFIG = table.freeze({
+    FOV = 150,
+    CIRCLE_COLOR = Color3.fromRGB(255, 255, 255),
+    CIRCLE_OPACITY = 1,
+    CIRCLE_SEGMENTS = 60,
+    CIRCLE_THICKNESS = 2,
+    LINE_COLOR = Color3.fromRGB(255, 0, 0),
+    LINE_OPACITY = 1,
+    LINE_THICKNESS = 1,
+    CACHE_INTERVAL = 0.5,
+    TEAM_INTERVAL = 1,
+    TEAM_REFRESH = 3,
+    PHANTOM_COLOR = vector.create(75, 105, 125),
+    GHOST_COLOR = vector.create(125, 97, 79),
+
+    WALL_LOGIC_INTERVAL = 0.03,
+    WALL_MAX_DISTANCE = 500,
+    WALL_SLICE = 0.002,
+    WALL_SCAN_INTERVAL = 1.5,
+    WALL_SCAN_TIMEOUT = 20,
+    WALL_CACHE_INTERVAL = 4,
+    WALL_REFRESH = 150,
+    WALL_MAX_PRIMITIVES = 300000,
+    WALL_MAX_PART_SIZE = 4096,
+    WALL_CHAR_RADIUS_SQ = 400,
+    WALL_MAX_TRANSPARENCY = 0.8,
+    WALL_MAX_BOX_CELLS = 8,
+})
+
+local UI_URL: string = "https://raw.githubusercontent.com/1ampr1me/libraries/056da49f13d19b48444b67e409c08b39ae9985be/main-uilib"
+
+local PHANTOM_BOARD_PATH = table.freeze({
+    "LeaderboardScreenGui",
+    "DisplayScoreFrame",
+    "Container",
+    "DisplayPhantomBoard",
+    "Container",
+})
+
+local globals: Inst = _G
+if globals.PF_Cleanup then globals.PF_Cleanup() end
+
+local run_id: number = (globals.PFSilentAimRun or 0) + 1
+globals.PFSilentAimRun = run_id
+
+globals.unsafe = true
+globals.maxspeed = 50
+globals.vspeed = false
+globals.key = "B"
+
+local dm: Inst = game
+local ws: Inst = workspace
+local players_service: Inst = dm:GetService("Players")
+local run_service: Inst = dm:GetService("RunService")
+local lp: Inst = players_service.LocalPlayer
+
 local clock = os.clock
 local ZERO = vector.create(0, 0, 0)
+
+-- Offsets are fetched at runtime for the current client version
+local client_version: string = dm:GetClientVersion()
+local offsets_url: string = `https://offsets.imtheo.lol/{client_version}/offsets.json`
+local offsets_data: Inst = crypt.json.decode(dm:HttpGet(offsets_url, "application/json") :: string)
+send_notification("found current version", "info")
+local TEXT_OFFSET: number = offsets_data.Offsets.GuiObject.Text
+local CHILDREN_START: number = offsets_data.Offsets.Instance.ChildrenStart
+local CHILDREN_END: number = offsets_data.Offsets.Instance.ChildrenEnd
+
+local WORLD_OFFSET: number = offsets_data.Offsets.Workspace.World
+local PRIMITIVES_OFFSET: number = offsets_data.Offsets.World.Primitives
+local PRIMITIVES_END_OFFSET: number = PRIMITIVES_OFFSET + 8
+local PART_PRIMITIVE: number = offsets_data.Offsets.BasePart.Primitive
+local PART_TRANSPARENCY: number = offsets_data.Offsets.BasePart.Transparency
+local PRIM_ROTATION: number = offsets_data.Offsets.Primitive.Rotation
+local PRIM_POSITION: number = offsets_data.Offsets.Primitive.Position
+local PRIM_SIZE: number = offsets_data.Offsets.Primitive.Size
+local PRIM_FLAGS: number = offsets_data.Offsets.Primitive.Flags
+local PRIM_INSTANCE: number = 0x218
+local FLAG_ANCHORED: number = 2
+local GRAVITY_OFFSET: number = offsets_data.Offsets.World.Gravity
+local PRIM_ASLV: number = offsets_data.Offsets.Primitive.AssemblyLinearVelocity
+
+local CELL: number = 32
+local KEY_BIAS: number = 32768
+local BOX_SIZE: number = 64
+local CACHEABLE: { [string]: boolean } = { Part = true, MeshPart = true, UnionOperation = true }
+
+local POS_AT: number = PRIM_POSITION - PRIM_ROTATION
+local FLAGS_AT: number = PRIM_FLAGS - PRIM_ROTATION
+local SIZE_AT: number = PRIM_SIZE - PRIM_ROTATION
+local INST_AT: number = PRIM_INSTANCE - PRIM_ROTATION
+local PRIM_SPAN: number = INST_AT + 8
+
+local readf32, readu8, readu32 = buffer.readf32, buffer.readu8, buffer.readu32
+
+local scratch: buffer = buffer.create(BOX_SIZE)
+
+local function new_grid(): Grid
+    return {
+        buf = buffer.create(1024 * BOX_SIZE),
+        count = 0,
+        cells = {},
+        always = {},
+        dyn_index = {},
+        dyn_prim = {},
+        stamp = buffer.create(0),
+    }
+end
+
+local state: State = {
+    ghost_team = nil,
+    phantom_team = nil,
+    lp_team = nil,
+    enemies = {},
+    next_teams = 0,
+    next_lp = 0,
+    next_enemies = 0,
+    grid = new_grid(),
+    next_parts = 0,
+    refresh_cursor = 0,
+    ray_id = 0,
+    world_state = "unknown",
+    col_major = false,
+    blocked = {},
+    next_vis = 0,
+    aim_pos = nil,
+}
+
+-- Menu-controlled runtime settings (defaults = initial menu state)
+local flags: Flags = {
+    Silent = false,
+    ShowFov = true,
+    FovSize = CONFIG.FOV,
+    Wallcheck = false,
+    Line = true,
+    Fly = false,
+}
+
+-- Snapshots written in PostLocal, read in Render
+local snap_mouse: vector = vector.create(0, 0, 0)
+
+local EMPTY_LINES: { vector } = {}
+local snap_center: vector = vector.create(0, 0, 0)
+local snap_lines: { vector } = EMPTY_LINES
+
+-- False once the script is re-executed, which stops the old loops
+local function alive(): boolean
+    return globals.PFSilentAimRun == run_id
+end
+
+-- Instance address from the Data hex string
+local function address_of(inst: Inst): number?
+    return tonumber(inst.Data) or tonumber(inst.Data, 16)
+end
+
+local function valid_ptr(p: number): boolean
+    return p > 0x10000 and p < 0x800000000000
+end
+
+-- Reads the child list straight from memory (GetChildren can lag behind), falls back to GetChildren
+local function children(inst: Inst): { Inst }
+    local addr: number? = address_of(inst)
+    if not addr then
+        return inst:GetChildren()
+    end
+
+    local list: number = memory.readu64(addr + CHILDREN_START)
+    if not valid_ptr(list) then
+        return inst:GetChildren()
+    end
+
+    local first: number = memory.readu64(list)
+    local last: number = memory.readu64(list + CHILDREN_END)
+    local count: number = (last - first) // 16
+    if not valid_ptr(first) or count < 0 or count > 20000 then
+        return inst:GetChildren()
+    end
+
+    local result: { Inst } = {}
+    for i = 0, count - 1 do
+        local child_addr: number = memory.readu64(first + i * 16)
+        if valid_ptr(child_addr) then
+            table.insert(result, pointer_to_userdata(child_addr))
+        end
+    end
+    return result
+end
+
+local function color_equals(value: any, target: vector): boolean
+    local kind: string = typeof(value)
+    if kind ~= "vector" and kind ~= "Vector3" then
+        return false
+    end
+    return value.X == target.X and value.Y == target.Y and value.Z == target.Z
+end
+
+-- Finds the Ghost/Phantom team folder names by matching the known team colors
+local function detect_teams()
+    local root: Inst? = ws:FindFirstChild("Players")
+    if not root then
+        return
+    end
+
+    for _, team in children(root) do
+        for _, character in children(team) do
+            local folder: Inst? = character:FindFirstChildOfClass("Folder")
+            if not folder then
+                continue
+            end
+
+            for _, item in children(folder) do
+                local description: any = item.Description
+                if type(description) ~= "table" then
+                    continue
+                end
+
+                local color: any = description.Color3
+                if color_equals(color, CONFIG.GHOST_COLOR) then
+                    state.ghost_team = team.Name
+                elseif color_equals(color, CONFIG.PHANTOM_COLOR) then
+                    state.phantom_team = team.Name
+                end
+            end
+        end
+    end
+end
+
+-- Local player is Phantom if listed on the Phantom scoreboard, Ghost if the board is filled without
+-- them, nil while the board is missing or empty (so a wrong team is never cached early in a round)
+local function detect_lp_team(): string?
+    local node: Inst? = lp:FindFirstChild("PlayerGui")
+    for _, name in PHANTOM_BOARD_PATH do
+        if not node then
+            return nil
+        end
+        node = node:FindFirstChild(name)
+    end
+    if not node then
+        return nil
+    end
+
+    local lp_name: string = lp.Name
+    local rows: number = 0
+    for _, row in children(node) do
+        local label: Inst? = row:FindFirstChild("TextPlayer")
+        if not label then
+            continue
+        end
+        rows += 1
+        if memory.readstring(label, TEXT_OFFSET) == lp_name then
+            return "Phantom"
+        end
+    end
+    if rows == 0 then
+        return nil
+    end
+    return "Ghost"
+end
+
+-- Enemy heads = character children that hold a BillboardGui (name tag)
+local function collect_heads(team_name: string): { Inst }
+    local heads: { Inst } = {}
+
+    local root: Inst? = ws:FindFirstChild("Players")
+    if not root then
+        return heads
+    end
+
+    local team: Inst? = root:FindFirstChild(team_name)
+    if not team then
+        return heads
+    end
+
+    for _, character in children(team) do
+        for _, item in children(character) do
+            if item:FindFirstChildOfClass("BillboardGui") then
+                table.insert(heads, item)
+            end
+        end
+    end
+    return heads
+end
+
+local function get_cam_pos(): vector?
+    local cam: Inst? = ws.CurrentCamera
+    if not cam then
+        return nil
+    end
+    return cam.Position
+end
+
+-- Time-sliced yielding so long rebuilds do not freeze the frame
+local function new_pacer(): () -> boolean
+    local start: number = os.clock()
+    return function(): boolean
+        if os.clock() - start < CONFIG.WALL_SLICE then
+            return false
+        end
+        task.wait()
+        start = os.clock()
+        return true
+    end
+end
+
+-- Slab test helper: clips the ray interval [t0, t1] against one box axis
+local function clip(o: number, d: number, h: number, t0: number, t1: number): (number, number)
+    if math.abs(d) < 1e-6 then
+        if o < -h or o > h then
+            return 1, 0
+        end
+        return t0, t1
+    end
+    local a: number = (-h - o) / d
+    local b: number = (h - o) / d
+    if a > b then
+        a, b = b, a
+    end
+    return math.max(t0, a), math.min(t1, b)
+end
+
+local function pack_key(x: number, y: number, z: number): number
+    return (x + KEY_BIAS) * 4294967296 + (y + KEY_BIAS) * 65536 + (z + KEY_BIAS)
+end
+
+-- Stores the box from `scratch` in the grid (dynamic boxes go to the always-test list)
+local function commit_box(g: Grid, prim: number, dynamic: boolean)
+    local index: number = g.count
+    if (index + 1) * BOX_SIZE > buffer.len(g.buf) then
+        local bigger: buffer = buffer.create(buffer.len(g.buf) * 2)
+        buffer.copy(bigger, 0, g.buf)
+        g.buf = bigger
+    end
+    buffer.copy(g.buf, index * BOX_SIZE, scratch, 0, BOX_SIZE)
+    g.count = index + 1
+
+    if dynamic then
+        table.insert(g.always, index)
+        table.insert(g.dyn_index, index)
+        table.insert(g.dyn_prim, prim)
+        return
+    end
+
+    local px, py, pz = readf32(scratch, 0), readf32(scratch, 4), readf32(scratch, 8)
+    local hx, hy, hz = readf32(scratch, 48), readf32(scratch, 52), readf32(scratch, 56)
+    local ex: number = math.abs(readf32(scratch, 12)) * hx + math.abs(readf32(scratch, 24)) * hy + math.abs(readf32(scratch, 36)) * hz
+    local ey: number = math.abs(readf32(scratch, 16)) * hx + math.abs(readf32(scratch, 28)) * hy + math.abs(readf32(scratch, 40)) * hz
+    local ez: number = math.abs(readf32(scratch, 20)) * hx + math.abs(readf32(scratch, 32)) * hy + math.abs(readf32(scratch, 44)) * hz
+    local x0, x1 = math.floor((px - ex) / CELL), math.floor((px + ex) / CELL)
+    local y0, y1 = math.floor((py - ey) / CELL), math.floor((py + ey) / CELL)
+    local z0, z1 = math.floor((pz - ez) / CELL), math.floor((pz + ez) / CELL)
+
+    if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > CONFIG.WALL_MAX_BOX_CELLS then
+        table.insert(g.always, index)
+        return
+    end
+
+    for cx = x0, x1 do
+        for cy = y0, y1 do
+            for cz = z0, z1 do
+                local key: number = pack_key(cx, cy, cz)
+                local list: { number }? = g.cells[key]
+                if not list then
+                    list = {}
+                    g.cells[key] = list
+                end
+                table.insert(list :: { number }, index)
+            end
+        end
+    end
+end
+
+local function finish_grid(g: Grid)
+    g.stamp = buffer.create(g.count * 4)
+end
+
+local function put(offset: number, v: vector)
+    buffer.writef32(scratch, offset, v.x)
+    buffer.writef32(scratch, offset + 4, v.y)
+    buffer.writef32(scratch, offset + 8, v.z)
+end
+
+local function write_scratch(pos: vector, right: vector, up: vector, look: vector, half: vector)
+    put(0, pos)
+    put(12, right)
+    put(24, up)
+    put(36, look)
+    put(48, half)
+    buffer.writef32(scratch, 60, vector.dot(half, half))
+end
+
+-- Copies a 3x3 rotation, transposing it when the game stores it row-major
+local function copy_axes(dst: buffer, dst_offset: number, src: buffer, src_offset: number)
+    if state.col_major then
+        buffer.copy(dst, dst_offset, src, src_offset, 36)
+        return
+    end
+    for column = 0, 2 do
+        for row = 0, 2 do
+            buffer.writef32(dst, dst_offset + column * 12 + row * 4, readf32(src, src_offset + (row * 3 + column) * 4))
+        end
+    end
+end
+
+-- Fallback grid build from Instance properties (used when the primitive list is unavailable)
+local function rebuild_from_instances(origin: vector, roots: { Inst })
+    local max_sq: number = CONFIG.WALL_MAX_DISTANCE * CONFIG.WALL_MAX_DISTANCE
+    local g: Grid = new_grid()
+
+    for _, inst in ws:GetDescendants() do
+        if not CACHEABLE[inst.ClassName] then
+            continue
+        end
+        if inst.Transparency >= CONFIG.WALL_MAX_TRANSPARENCY then
+            continue
+        end
+
+        local pos: vector = inst.Position
+        local offset: vector = pos - origin
+        if vector.dot(offset, offset) > max_sq then
+            continue
+        end
+
+        local half: vector = inst.Size * 0.5
+        local radius_sq: number = vector.dot(half, half)
+
+        if radius_sq < CONFIG.WALL_CHAR_RADIUS_SQ then
+            local owned: boolean = false
+            for _, root in roots do
+                if inst:IsDescendantOf(root) then
+                    owned = true
+                    break
+                end
+            end
+            if owned then
+                continue
+            end
+        end
+
+        write_scratch(pos, inst.RightVector, inst.UpVector, inst.LookVector, half)
+        commit_box(g, 0, false)
+    end
+
+    finish_grid(g)
+    state.grid = g
+end
+
+-- Locates the world's primitive pointer array and its length
+local function load_primitive_list(): (number?, number)
+    local workspace_addr: number? = address_of(ws)
+    if not workspace_addr then
+        return nil, 0
+    end
+
+    local world: number = memory.readu64(workspace_addr + WORLD_OFFSET)
+    if not valid_ptr(world) then
+        return nil, 0
+    end
+
+    local array: number = memory.readu64(world + PRIMITIVES_OFFSET)
+    local finish: number = memory.readu64(world + PRIMITIVES_END_OFFSET)
+    if not valid_ptr(array) or finish <= array then
+        return nil, 0
+    end
+
+    local count: number = (finish - array) // 8
+    if count < 1 or count > CONFIG.WALL_MAX_PRIMITIVES then
+        return nil, 0
+    end
+    return array, count
+end
+
+-- Validates the memory layout against the camera Part and detects row/column-major rotation
+local function calibrate(array: number, count: number): boolean?
+    local cam: Inst? = ws.CurrentCamera
+    local part: Inst? = if cam then cam:FindFirstChild("Part") else nil
+    if not part then
+        return nil
+    end
+
+    local part_addr: number? = address_of(part)
+    if not part_addr then
+        return false
+    end
+    local prim: number = memory.readu64(part_addr + PART_PRIMITIVE)
+    if not valid_ptr(prim) then
+        return false
+    end
+
+    local list: buffer = memory.readbuffer(array, count * 8)
+    local found: boolean = false
+    for i = 0, count - 1 do
+        if readu32(list, i * 8) + readu32(list, i * 8 + 4) * 4294967296 == prim then
+            found = true
+            break
+        end
+    end
+    if not found then
+        return false
+    end
+
+    if memory.readu64(prim + PRIM_INSTANCE) ~= part_addr then
+        return false
+    end
+    local pos_diff: vector = memory.readvector(prim + PRIM_POSITION) - part.Position
+    if vector.dot(pos_diff, pos_diff) > 25 then
+        return false
+    end
+    local size_diff: vector = memory.readvector(prim + PRIM_SIZE) - part.Size
+    if vector.dot(size_diff, size_diff) > 0.01 then
+        return false
+    end
+
+    local m: buffer = memory.readbuffer(prim + PRIM_ROTATION, 36)
+    local right: vector = part.RightVector
+    local up: vector = part.UpVector
+    local row_score: number = math.abs(vector.dot(vector.create(readf32(m, 0), readf32(m, 12), readf32(m, 24)), right))
+        + math.abs(vector.dot(vector.create(readf32(m, 4), readf32(m, 16), readf32(m, 28)), up))
+    local col_score: number = math.abs(vector.dot(vector.create(readf32(m, 0), readf32(m, 4), readf32(m, 8)), right))
+        + math.abs(vector.dot(vector.create(readf32(m, 12), readf32(m, 16), readf32(m, 20)), up))
+    if math.max(row_score, col_score) < 1.8 then
+        return false
+    end
+
+    if math.abs(col_score - row_score) < 0.1 then
+        return nil
+    end
+
+    state.col_major = col_score > row_score
+    return true
+end
+
+-- Main grid build from the world primitive list (time-sliced, skips characters and terrain)
+local function rebuild_from_world(array: number, count: number, start_origin: vector, roots: { Inst }, pace: () -> boolean)
+    local excluded: { [number]: boolean } = {}
+    for _, root in roots do
+        for _, inst in root:GetDescendants() do
+            if not CACHEABLE[inst.ClassName] then
+                continue
+            end
+            local addr: number? = address_of(inst)
+            if addr then
+                excluded[memory.readu64(addr + PART_PRIMITIVE)] = true
+            end
+        end
+    end
+    local terrain: Inst? = ws:FindFirstChild("Terrain")
+    local terrain_addr: number? = if terrain then address_of(terrain) else nil
+    if terrain_addr then
+        excluded[memory.readu64(terrain_addr + PART_PRIMITIVE)] = true
+    end
+
+    local list: buffer = memory.readbuffer(array, count * 8)
+    local max_sq: number = CONFIG.WALL_MAX_DISTANCE * CONFIG.WALL_MAX_DISTANCE
+    local max_size: number = CONFIG.WALL_MAX_PART_SIZE
+    local origin: vector = start_origin
+    local g: Grid = new_grid()
+
+    for i = 0, count - 1 do
+        if i % 128 == 0 and pace() then
+            origin = get_cam_pos() or origin
+        end
+
+        local prim: number = readu32(list, i * 8) + readu32(list, i * 8 + 4) * 4294967296
+        if excluded[prim] or not valid_ptr(prim) then
+            continue
+        end
+
+        local offset: vector = memory.readvector(prim + PRIM_POSITION) - origin
+        if not (vector.dot(offset, offset) <= max_sq) then
+            continue
+        end
+
+        local data: buffer = memory.readbuffer(prim + PRIM_ROTATION, PRIM_SPAN)
+        local sx, sy, sz = readf32(data, SIZE_AT), readf32(data, SIZE_AT + 4), readf32(data, SIZE_AT + 8)
+        if not (sx <= max_size and sy <= max_size and sz <= max_size) then
+            continue
+        end
+
+        local inst: number = readu32(data, INST_AT) + readu32(data, INST_AT + 4) * 4294967296
+        if not valid_ptr(inst) or memory.readf32(inst + PART_TRANSPARENCY) >= CONFIG.WALL_MAX_TRANSPARENCY then
+            continue
+        end
+
+        buffer.copy(scratch, 0, data, POS_AT, 12)
+        copy_axes(scratch, 12, data, 0)
+        local hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+        buffer.writef32(scratch, 48, hx)
+        buffer.writef32(scratch, 52, hy)
+        buffer.writef32(scratch, 56, hz)
+        buffer.writef32(scratch, 60, hx * hx + hy * hy + hz * hz)
+
+        local anchored: boolean = (readu8(data, FLAGS_AT) // FLAG_ANCHORED) % 2 == 1
+        commit_box(g, prim, not anchored)
+    end
+
+    finish_grid(g)
+    state.grid = g
+end
+
+-- Picks the best rebuild path (world primitives, else instances) and schedules the next one
+local function run_parts_rebuild(origin: vector)
+    local roots: { Inst } = {}
+    local players_root: Inst? = ws:FindFirstChild("Players")
+    if players_root then
+        table.insert(roots, players_root)
+    end
+    local cam: Inst? = ws.CurrentCamera
+    if cam then
+        table.insert(roots, cam)
+    end
+
+    if state.world_state ~= "failed" then
+        local array, count = load_primitive_list()
+        if array then
+            if state.world_state == "unknown" then
+                local verdict: boolean? = calibrate(array, count)
+                if verdict == true then
+                    state.world_state = "ok"
+                elseif verdict == false then
+                    state.world_state = "failed"
+                end
+            end
+            if state.world_state == "ok" then
+                rebuild_from_world(array, count, origin, roots, new_pacer())
+                state.next_parts = os.clock() + CONFIG.WALL_SCAN_INTERVAL
+                return
+            end
+        end
+    end
+
+    rebuild_from_instances(origin, roots)
+    state.next_parts = os.clock() + CONFIG.WALL_CACHE_INTERVAL
+end
+
+-- Re-reads position/rotation of moving (unanchored) boxes, a few per tick
+local function refresh_boxes()
+    if state.world_state ~= "ok" then
+        return
+    end
+    local g: Grid = state.grid
+    local n: number = #g.dyn_index
+    if n == 0 then
+        return
+    end
+
+    for _ = 1, math.min(CONFIG.WALL_REFRESH, n) do
+        state.refresh_cursor = state.refresh_cursor % n + 1
+        local data: buffer = memory.readbuffer(g.dyn_prim[state.refresh_cursor] + PRIM_ROTATION, POS_AT + 12)
+
+        if not (math.abs(readf32(data, POS_AT)) < 1e6 and math.abs(readf32(data, POS_AT + 4)) < 1e6 and math.abs(readf32(data, POS_AT + 8)) < 1e6) then
+            continue
+        end
+
+        local base: number = g.dyn_index[state.refresh_cursor] * BOX_SIZE
+        buffer.copy(g.buf, base, data, POS_AT, 12)
+        copy_axes(g.buf, base + 12, data, 0)
+    end
+end
+
+-- Segment vs oriented box test (bounding-sphere prefilter, then slab clipping)
+local function box_blocks(g: Grid, index: number, ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, ux: number, uy: number, uz: number, len: number): boolean
+    local buf: buffer = g.buf
+    local p: number = index * BOX_SIZE
+    local bx, by, bz = readf32(buf, p), readf32(buf, p + 4), readf32(buf, p + 8)
+
+    local t: number = math.clamp((bx - ox) * ux + (by - oy) * uy + (bz - oz) * uz, 0, len)
+    local qx, qy, qz = bx - (ox + ux * t), by - (oy + uy * t), bz - (oz + uz * t)
+    if qx * qx + qy * qy + qz * qz > readf32(buf, p + 60) then
+        return false
+    end
+
+    local rx, ry, rz = readf32(buf, p + 12), readf32(buf, p + 16), readf32(buf, p + 20)
+    local upx, upy, upz = readf32(buf, p + 24), readf32(buf, p + 28), readf32(buf, p + 32)
+    local lx, ly, lz = readf32(buf, p + 36), readf32(buf, p + 40), readf32(buf, p + 44)
+    local relx, rely, relz = ox - bx, oy - by, oz - bz
+    local t0, t1 = 0, 1
+    t0, t1 = clip(relx * rx + rely * ry + relz * rz, dx * rx + dy * ry + dz * rz, readf32(buf, p + 48), t0, t1)
+    t0, t1 = clip(relx * upx + rely * upy + relz * upz, dx * upx + dy * upy + dz * upz, readf32(buf, p + 52), t0, t1)
+    t0, t1 = clip(relx * lx + rely * ly + relz * lz, dx * lx + dy * ly + dz * lz, readf32(buf, p + 56), t0, t1)
+
+    return t0 > 0 and t0 <= t1
+end
+
+-- Walks the segment through the 3D grid (DDA) and tests every box it crosses
+local function segment_blocked(o: vector, seg: vector): boolean
+    local len: number = vector.magnitude(seg)
+    if len < 1e-4 then
+        return false
+    end
+
+    local g: Grid = state.grid
+    state.ray_id += 1
+    local id: number = state.ray_id
+    local ox, oy, oz = o.x, o.y, o.z
+    local dx, dy, dz = seg.x, seg.y, seg.z
+    local ux, uy, uz = dx / len, dy / len, dz / len
+
+    for _, index in g.always do
+        if box_blocks(g, index, ox, oy, oz, dx, dy, dz, ux, uy, uz, len) then
+            return true
+        end
+    end
+
+    local cx: number = math.floor(ox / CELL)
+    local cy: number = math.floor(oy / CELL)
+    local cz: number = math.floor(oz / CELL)
+    local step_x: number = if dx > 0 then 1 else -1
+    local step_y: number = if dy > 0 then 1 else -1
+    local step_z: number = if dz > 0 then 1 else -1
+    local t_delta_x: number = if dx ~= 0 then CELL / math.abs(dx) else math.huge
+    local t_delta_y: number = if dy ~= 0 then CELL / math.abs(dy) else math.huge
+    local t_delta_z: number = if dz ~= 0 then CELL / math.abs(dz) else math.huge
+    local t_max_x: number = if dx ~= 0 then ((if dx > 0 then cx + 1 else cx) * CELL - ox) / dx else math.huge
+    local t_max_y: number = if dy ~= 0 then ((if dy > 0 then cy + 1 else cy) * CELL - oy) / dy else math.huge
+    local t_max_z: number = if dz ~= 0 then ((if dz > 0 then cz + 1 else cz) * CELL - oz) / dz else math.huge
+
+    for _ = 1, 1024 do
+        local list: { number }? = g.cells[pack_key(cx, cy, cz)]
+        if list then
+            for _, index in list do
+                if readu32(g.stamp, index * 4) ~= id then
+                    buffer.writeu32(g.stamp, index * 4, id)
+                    if box_blocks(g, index, ox, oy, oz, dx, dy, dz, ux, uy, uz, len) then
+                        return true
+                    end
+                end
+            end
+        end
+
+        if t_max_x < t_max_y and t_max_x < t_max_z then
+            if t_max_x > 1 then
+                break
+            end
+            cx += step_x
+            t_max_x += t_delta_x
+        elseif t_max_y < t_max_z then
+            if t_max_y > 1 then
+                break
+            end
+            cy += step_y
+            t_max_y += t_delta_y
+        else
+            if t_max_z > 1 then
+                break
+            end
+            cz += step_z
+            t_max_z += t_delta_z
+        end
+    end
+
+    return false
+end
+
+local function is_visible(cam_pos: vector, head_pos: vector): boolean
+    if state.grid.count == 0 then
+        return false
+    end
+    return not segment_blocked(cam_pos, head_pos - cam_pos)
+end
+
+-- FULL 3D AIM: all three basis vectors written. LookVector setter inverts the sign, so the
+-- normalized direction to the target is written negated. Up is a 0.01-y hint so cross() does
+-- not collapse at near-vertical look. Right is rebuilt to keep the basis orthonormal.
+local function apply_aim(part: Inst, target: vector)
+    local dir: vector = vector.normalize(target - part.Position)
+    part.LookVector = -dir
+    part.UpVector = vector.create(0, 0.01, 0)
+    part.RightVector = vector.cross(part.LookVector, part.UpVector)
+end
+
+-- Re-checks both team names and the local player's team; on a change the enemy list is rebuilt at once
+local function refresh_teams(now: number)
+    if now >= state.next_teams then
+        state.next_teams = now + (if state.ghost_team and state.phantom_team then CONFIG.TEAM_REFRESH else CONFIG.TEAM_INTERVAL)
+        local old_ghost, old_phantom = state.ghost_team, state.phantom_team
+        detect_teams()
+        if state.ghost_team ~= old_ghost or state.phantom_team ~= old_phantom then
+            state.next_enemies = 0
+        end
+    end
+
+    if now >= state.next_lp then
+        state.next_lp = now + CONFIG.TEAM_INTERVAL
+        local team: string? = detect_lp_team()
+        if team ~= state.lp_team then
+            state.lp_team = team
+            state.next_enemies = 0
+            state.enemies = {}
+            state.blocked = {}
+        end
+    end
+end
+
+-- PostLocal tick: refreshes teams/enemies, picks the target and applies the aim
+local function update()
+    state.aim_pos = nil
+
+    if not flags.Silent then
+        snap_lines = EMPTY_LINES
+        return
+    end
+
+    local cam: Inst? = ws.CurrentCamera
+    if not cam then
+        snap_lines = EMPTY_LINES
+        return
+    end
+
+    local now: number = os.clock()
+    local mouse: vector = getmouseposition()
+    snap_mouse = mouse
+
+    -- The camera "Part" is the game's aim origin; it exists only while in a round
+    local part: Inst? = cam:FindFirstChild("Part")
+    if not part then
+        state.lp_team = nil
+        state.next_lp = 0
+        snap_lines = EMPTY_LINES
+        return
+    end
+
+    local cam_pos: vector = cam.Position
+
+    if flags.Wallcheck then
+        if now >= state.next_parts then
+            state.next_parts = now + CONFIG.WALL_SCAN_TIMEOUT
+            task.spawn(run_parts_rebuild, cam_pos)
+        end
+        refresh_boxes()
+    end
+
+    refresh_teams(now)
+
+    -- Enemy team = the opposite of the local player's team
+    if now >= state.next_enemies then
+        state.next_enemies = now + CONFIG.CACHE_INTERVAL
+        local enemy_team: string? = nil
+        if state.lp_team == "Phantom" then
+            enemy_team = state.ghost_team
+        elseif state.lp_team == "Ghost" then
+            enemy_team = state.phantom_team
+        end
+        state.enemies = if enemy_team then collect_heads(enemy_team) else {}
+    end
+
+    local enemies: { Inst } = state.enemies
+    if #enemies == 0 then
+        snap_lines = EMPTY_LINES
+        return
+    end
+
+    -- Per-head line-of-sight result, refreshed on a short timer
+    if flags.Wallcheck and now >= state.next_vis then
+        state.next_vis = now + CONFIG.WALL_LOGIC_INTERVAL
+        local seen: { [Inst]: boolean } = {}
+        for _, head in enemies do
+            if head.Parent == nil then
+                continue
+            end
+            seen[head] = true
+            state.blocked[head] = not is_visible(cam_pos, head.Position)
+        end
+
+        for head in state.blocked do
+            if not seen[head] then
+                state.blocked[head] = nil
+            end
+        end
+    end
+
+    local view: vector = cam.ViewportSize
+    local fov_sq: number = flags.FovSize * flags.FovSize
+    local best_pos: vector? = nil
+    local best_dist_sq: number = math.huge
+    local best_screen: vector? = nil
+
+    -- Single target: the enemy head whose screen point is closest to the mouse (FOV circle center)
+    for _, head in enemies do
+        if head.Parent == nil then
+            continue
+        end
+
+        if flags.Wallcheck and state.blocked[head] ~= false then
+            continue
+        end
+
+        local head_pos: vector = head.Position
+        local screen: vector, visible: boolean = cam:WorldToScreenPoint(head_pos)
+        if not visible then
+            continue
+        end
+
+        local dx: number = screen.X - mouse.X
+        local dy: number = screen.Y - mouse.Y
+        local dist_sq: number = dx * dx + dy * dy
+        if dist_sq > fov_sq then
+            continue
+        end
+
+        if dist_sq < best_dist_sq then
+            best_dist_sq = dist_sq
+            best_pos = head_pos
+            best_screen = vector.create(screen.X, screen.Y, 0)
+        end
+    end
+
+    snap_center = mouse
+    snap_lines = if best_screen then { best_screen } else EMPTY_LINES
+
+    if not best_pos or not isleftpressed() then
+        return
+    end
+
+    -- Remember the target so the Pre/Post events below can reapply it
+    state.aim_pos = best_pos
+    apply_aim(part, best_pos)
+end
+
+-- Re-writes the aim on every event so the game's own camera write cannot overwrite it
+local function reapply_aim()
+    if not alive() then
+        return
+    end
+
+    local target: vector? = state.aim_pos
+    if not target or not isleftpressed() then
+        return
+    end
+
+    local cam: Inst? = ws.CurrentCamera
+    local part: Inst? = if cam then cam:FindFirstChild("Part") else nil
+    if not part then
+        return
+    end
+    apply_aim(part, target)
+end
+
+-- GUN MODS ---------------------------------------------------------------------------------------
 
 -- Pause after the LAST click before the batch is applied (gc scans are slow, so clicks are collected first)
 local DEBOUNCE = 0.8
@@ -24,9 +997,7 @@ local features = {
     { name = "No recoil", recoil = true, sets = {} },
     { name = "No spread", sets = { { hipfirespread = 0 }, { hipfirestability = 20, hipfirespreadrecover = 100 } } },
     { name = "Instant reload", sets = { { timescale = 0 } } },
-    -- All four keys exist together in every gun table
     { name = "Instant equip", sets = { { equiptime = 0, unequiptime = 0, equipspeed = 100, unequipspeed = 100 } } },
-    -- aimspeed alone also matches altaimdata entries (alt sights)
     { name = "Fast ADS", sets = { { aimspeed = 100 }, { unaimspeed = 100, magnifyspeed = 100, unmagnifyspeed = 100 } } },
     { name = "No sway", sets = { { idleswayampaimmult = 0, idleswayamphipmult = 0 }, { nosway = true } } },
     { name = "Aim walk speed", sets = { aimWalk }, slider = true },
@@ -130,8 +1101,91 @@ local function recoilPass(cf)
     cf.nextPass = clock() + (found == 0 and 1 or 10)
 end
 
--- Menu: UI library requires ui:update() in PostLocal and ui:render() in Render
-local ui = UI.new({ Title = "SEVERE | PF", Key = "RightShift", Width = 260, X = 200, Y = 100,
+-- FLY --------------------------------------------------------------------------------------------
+
+local fly_set = false
+local fly_was = false
+local fly_debounce = false
+local fly_ogg = 196.2
+local fly_world_set = 0
+
+-- Called every PostLocal; the bind key flips flags.Fly, so the menu toggle and the key stay in sync.
+-- Camera and world are re-read every tick so a new round/server does not leave stale references.
+local function fly_tick()
+    local pressed = getpressedkeys()
+    if table.find(pressed, globals.key) and not fly_debounce then
+        fly_debounce = true
+        flags.Fly = not flags.Fly
+    elseif not table.find(pressed, globals.key) and fly_debounce then
+        fly_debounce = false
+    end
+
+    local toggled = flags.Fly
+    local world = memory.readu64(workspace, WORLD_OFFSET)
+
+    -- the world was recreated: its gravity is already default, so just re-apply on the new one
+    if fly_set and world ~= fly_world_set then
+        fly_set = false
+    end
+
+    -- restore gravity when fly is turned off
+    if fly_was and not toggled and fly_set then
+        if valid_ptr(world) then
+            memory.writef32(world, GRAVITY_OFFSET, fly_ogg)
+        end
+        fly_set = false
+    end
+    fly_was = toggled
+
+    if toggled then
+        if globals.unsafe and not fly_set and valid_ptr(world) then
+            local current = memory.readf32(world, GRAVITY_OFFSET)
+            fly_ogg = if current > 1 then current else 196.2
+            memory.writef32(world, GRAVITY_OFFSET, 0)
+            fly_world_set = world
+            fly_set = true
+        end
+        local fly_cam = ws.CurrentCamera
+        if not fly_cam then return end
+        local char = lp.Character
+        if game.PlaceId == 292439477 then
+            char = ws.Ignore:FindFirstChildOfClass("Model")
+        end
+        if not char then return end
+        local part = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+        if not part then return end
+        local pprim = memory.readu64(part, PART_PRIMITIVE)
+        local lv = fly_cam.CFrame.LookVector
+        local rv = fly_cam.CFrame.RightVector
+        if globals.vspeed then
+            lv = Vector3.new(lv.X, 0, lv.Z)
+            rv = Vector3.new(rv.X, 0, rv.Z)
+        end
+        local direction = Vector3.new(0, 0, 0)
+        if table.find(pressed, "W") then direction = direction - lv end
+        if table.find(pressed, "S") then direction = direction + lv end
+        if table.find(pressed, "A") then direction = direction - rv end
+        if table.find(pressed, "D") then direction = direction + rv end
+        if vector.magnitude(direction) > 0 then
+            local target = vector.normalize(direction) * globals.maxspeed
+            memory.writevector(pprim, PRIM_ASLV, target)
+        else
+            memory.writevector(pprim, PRIM_ASLV, Vector3.new(0, 0, 0))
+        end
+    end
+end
+
+-- MENU -------------------------------------------------------------------------------------------
+
+local UI: Inst = loadstring(dm:HttpGet(UI_URL) :: string)()
+local ui: Inst = UI.new({
+    Title = "SEVERE | PF",
+    Key = "RightShift",
+    Width = 260,
+    X = 200,
+    Y = 100,
+    Flags = flags,
+    BlockOver = true,
     Stat = { Label = "GC", Value = function()
         if applying then return "applying" end
         local n = 0
@@ -141,22 +1195,78 @@ local ui = UI.new({ Title = "SEVERE | PF", Key = "RightShift", Width = 260, X = 
     end },
 })
 
-local tab = ui:tab("Gun mods")
+local gun_tab = ui:tab("Gun mods")
 for i, f in features do
-    tab:toggle({ Name = f.name, Flag = f.name, Default = i == 1, OnChange = onToggle })
+    gun_tab:toggle({ Name = f.name, Flag = f.name, Default = i == 1, OnChange = onToggle })
     if f.slider then
-        tab:slider({ Name = "AIM WALK MULT", Flag = "aimwalkspeedmult", Store = aimWalk,
+        gun_tab:slider({ Name = "AIM WALK MULT", Flag = "aimwalkspeedmult", Store = aimWalk,
             Min = 1, Max = 4, Step = 0.1, Suffix = "x", Default = 2,
             Show = function() return ui.Flags[f.name] == true end })
     end
 end
 
+local silent_tab = ui:tab("Silent")
+silent_tab:toggle({ Name = "Silent Aim", Flag = "Silent" })
+silent_tab:toggle({ Name = "FOV Circle", Flag = "ShowFov" })
+silent_tab:slider({ Name = "FOV Size", Flag = "FovSize", Min = 20, Max = 500, Step = 5, Suffix = "px",
+    Show = function() return ui.Flags.ShowFov == true end })
+silent_tab:toggle({ Name = "Wallcheck", Flag = "Wallcheck" })
+silent_tab:toggle({ Name = "Target Line", Flag = "Line" })
+
+local fly_tab = ui:tab("Fly")
+fly_tab:toggle({ Name = "Fly [bind: B]", Flag = "Fly" })
+fly_tab:slider({ Name = "FLY SPEED", Flag = "maxspeed", Store = globals,
+    Min = 20, Max = 50, Step = 1, Default = 50,
+    Show = function() return ui.Flags.Fly == true end })
+
 -- "Unlock guns + attachments" is on by default: queue it for the first batch
 pending[features[1]] = true
 lastChange = 0
 
-local connLocal = RunService.PostLocal:Connect(function() ui:update() end)
-local connRender = RunService.Render:Connect(function() ui:render() end)
+local connections = {}
+
+for _, event in { run_service.PreLocal, run_service.PreData, run_service.PostData, run_service.PreModel, run_service.PostModel } do
+    table.insert(connections, event:Connect(reapply_aim))
+end
+
+-- Logic and menu input run in PostLocal
+table.insert(connections, run_service.PostLocal:Connect(function()
+    if not alive() then
+        return
+    end
+    ui:update()
+    update()
+    fly_tick()
+end))
+
+-- Render draws only: FOV circle, target line, then the menu on top
+table.insert(connections, run_service.Render:Connect(function()
+    if not alive() then
+        return
+    end
+
+    if flags.Silent then
+        if flags.ShowFov then
+            DrawingImmediate.Circle(
+                snap_mouse,
+                flags.FovSize,
+                CONFIG.CIRCLE_COLOR,
+                CONFIG.CIRCLE_OPACITY,
+                CONFIG.CIRCLE_SEGMENTS,
+                CONFIG.CIRCLE_THICKNESS
+            )
+        end
+
+        if flags.Line then
+            local center: vector = snap_center
+            for _, target in snap_lines do
+                DrawingImmediate.Line(center, target, CONFIG.LINE_COLOR, CONFIG.LINE_OPACITY, 1, CONFIG.LINE_THICKNESS)
+            end
+        end
+    end
+
+    ui:render()
+end))
 
 -- Worker: waits until clicks stop for DEBOUNCE seconds, then applies the whole batch in one pass
 task.spawn(function()
@@ -199,10 +1309,21 @@ task.spawn(function()
     end
 end)
 
-G.PF_Cleanup = function()
+-- Stops every loop, restores gravity and all gc changes
+globals.PF_Cleanup = function()
     running = false
-    connLocal:Disconnect()
-    connRender:Disconnect()
+    state.aim_pos = nil
+    flags.Fly = false
+    for _, c in connections do
+        c:Disconnect()
+    end
+    if fly_set then
+        local world = memory.readu64(workspace, WORLD_OFFSET)
+        if valid_ptr(world) then
+            memory.writef32(world, GRAVITY_OFFSET, fly_ogg)
+        end
+        fly_set = false
+    end
     ui:destroy()
     for _, f in features do
         if f.undos then
