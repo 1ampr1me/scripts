@@ -1,3 +1,6 @@
+--!strict
+--!optimize 2
+
 local gc = loadstring(game:HttpGet("https://raw.githubusercontent.com/Interception-m/severe-gc-shit/refs/heads/main/sev_gc_shit.lua", true))()
 
 type Inst = any
@@ -10,6 +13,12 @@ type Grid = {
     dyn_index: { number },
     dyn_prim: { number },
     stamp: buffer,
+}
+
+type Track = {
+    pos: vector,
+    t: number,
+    vel: vector,
 }
 
 type State = {
@@ -29,6 +38,7 @@ type State = {
     blocked: { [Inst]: boolean },
     next_vis: number,
     aim_pos: vector?,
+    track: { [number]: Track },
 }
 
 type Flags = {
@@ -37,6 +47,7 @@ type Flags = {
     FovSize: number,
     Wallcheck: boolean,
     Line: boolean,
+    Predict: boolean,
     Fly: boolean,
 }
 
@@ -56,6 +67,15 @@ local CONFIG = table.freeze({
     TEAM_REFRESH = 3,
     PHANTOM_COLOR = vector.create(75, 105, 125),
     GHOST_COLOR = vector.create(125, 97, 79),
+
+    -- BALLISTIC
+    BULLETSPEED = 2200, -- studs/s, average bullet speed used for the lead time (no drop compensation)
+    PREDICT_ITERATIONS = 3, -- lead refinement passes, 3 is enough to converge
+    VEL_SMOOTH = 0.4, -- how fast the tracked velocity follows new samples (0..1)
+    VEL_STALE = 0.3, -- seconds without movement before the velocity is zeroed
+    VEL_MAX_SPEED = 200, -- samples faster than this (studs/s) are teleports/garbage and reset the velocity
+    VEL_MAX_GAP = 0.5, -- seconds between two samples above which the old sample is too old to use
+    TRACK_TTL = 5, -- seconds after which an unseen enemy record is dropped
 
     WALL_LOGIC_INTERVAL = 0.03,
     WALL_MAX_DISTANCE = 500,
@@ -168,6 +188,7 @@ local state: State = {
     blocked = {},
     next_vis = 0,
     aim_pos = nil,
+    track = {},
 }
 
 -- Menu-controlled runtime settings (defaults = initial menu state)
@@ -177,6 +198,7 @@ local flags: Flags = {
     FovSize = CONFIG.FOV,
     Wallcheck = false,
     Line = true,
+    Predict = false,
     Fly = false,
 }
 
@@ -331,6 +353,51 @@ local function get_cam_pos(): vector?
         return nil
     end
     return cam.Position
+end
+
+-- PF moves characters by CFrame, so AssemblyLinearVelocity stays 0: velocity is built from position changes.
+-- A sample is taken only when the position really changed, because replication is slower than frames.
+local function track_velocity(key: number, pos: vector, now: number)
+    local rec: Track? = state.track[key]
+    if not rec then
+        state.track[key] = { pos = pos, t = now, vel = ZERO }
+        return
+    end
+
+    if pos == rec.pos then
+        if now - rec.t > CONFIG.VEL_STALE then
+            rec.vel = ZERO
+        end
+        return
+    end
+
+    local dt: number = now - rec.t
+    if dt < 0.001 then
+        return
+    end
+
+    local raw: vector = (pos - rec.pos) / dt
+    if dt > CONFIG.VEL_MAX_GAP or vector.magnitude(raw) > CONFIG.VEL_MAX_SPEED then
+        rec.vel = ZERO
+    else
+        rec.vel = rec.vel + (raw - rec.vel) * CONFIG.VEL_SMOOTH
+    end
+    rec.pos = pos
+    rec.t = now
+end
+
+-- Linear lead: the travel time grows because the lead point is farther away, so it is iterated
+local function predict(target_pos: vector, target_vel: vector, origin: vector): vector
+    if vector.dot(target_vel, target_vel) < 1 then
+        return target_pos
+    end
+
+    local aim: vector = target_pos
+    for _ = 1, CONFIG.PREDICT_ITERATIONS do
+        local travel: number = vector.magnitude(aim - origin) / CONFIG.BULLETSPEED
+        aim = target_pos + target_vel * travel
+    end
+    return aim
 end
 
 -- Time-sliced yielding so long rebuilds do not freeze the frame
@@ -885,6 +952,13 @@ local function update()
             enemy_team = state.phantom_team
         end
         state.enemies = if enemy_team then collect_heads(enemy_team) else {}
+
+        -- Drop velocity records of enemies that are gone
+        for key, rec in state.track do
+            if now - rec.t > CONFIG.TRACK_TTL then
+                state.track[key] = nil
+            end
+        end
     end
 
     local enemies: { Inst } = state.enemies
@@ -915,6 +989,7 @@ local function update()
     local view: vector = cam.ViewportSize
     local fov_sq: number = flags.FovSize * flags.FovSize
     local best_pos: vector? = nil
+    local best_key: number? = nil
     local best_dist_sq: number = math.huge
     local best_screen: vector? = nil
 
@@ -924,11 +999,17 @@ local function update()
             continue
         end
 
+        -- With prediction on, velocity is tracked for every enemy (also hidden ones) so the history is ready when one becomes a target
+        local head_pos: vector = head.Position
+        local head_key: number? = if flags.Predict then address_of(head) else nil
+        if head_key then
+            track_velocity(head_key, head_pos, now)
+        end
+
         if flags.Wallcheck and state.blocked[head] ~= false then
             continue
         end
 
-        local head_pos: vector = head.Position
         local screen: vector, visible: boolean = cam:WorldToScreenPoint(head_pos)
         if not visible then
             continue
@@ -944,6 +1025,7 @@ local function update()
         if dist_sq < best_dist_sq then
             best_dist_sq = dist_sq
             best_pos = head_pos
+            best_key = head_key
             best_screen = vector.create(screen.X, screen.Y, 0)
         end
     end
@@ -955,9 +1037,13 @@ local function update()
         return
     end
 
+    -- Lead the target by its tracked velocity; the line above still points at the real head
+    local rec: Track? = if best_key then state.track[best_key] else nil
+    local aim: vector = if rec then predict(best_pos, rec.vel, part.Position) else best_pos
+
     -- Remember the target so the Pre/Post events below can reapply it
-    state.aim_pos = best_pos
-    apply_aim(part, best_pos)
+    state.aim_pos = aim
+    apply_aim(part, aim)
 end
 
 -- Re-writes the aim on every event so the game's own camera write cannot overwrite it
@@ -1104,23 +1190,32 @@ end
 -- FLY --------------------------------------------------------------------------------------------
 
 local fly_set = false
+local fly_on = false
 local fly_was = false
 local fly_debounce = false
 local fly_ogg = 196.2
 local fly_world_set = 0
 
--- Called every PostLocal; the bind key flips flags.Fly, so the menu toggle and the key stay in sync.
+-- Called every PostLocal; the menu toggle (flags.Fly) enables the feature, the bind key then switches
+-- flight on/off (fly_on). With the menu toggle off the bind does nothing and flight is off.
 -- Camera and world are re-read every tick so a new round/server does not leave stale references.
 local function fly_tick()
     local pressed = getpressedkeys()
-    if table.find(pressed, globals.key) and not fly_debounce then
+    local bind_down = table.find(pressed, globals.key) ~= nil
+    if bind_down and not fly_debounce then
         fly_debounce = true
-        flags.Fly = not flags.Fly
-    elseif not table.find(pressed, globals.key) and fly_debounce then
+        if flags.Fly then
+            fly_on = not fly_on
+        end
+    elseif not bind_down and fly_debounce then
         fly_debounce = false
     end
 
-    local toggled = flags.Fly
+    if not flags.Fly then
+        fly_on = false
+    end
+
+    local toggled = fly_on
     local world = memory.readu64(workspace, WORLD_OFFSET)
 
     -- the world was recreated: its gravity is already default, so just re-apply on the new one
@@ -1212,6 +1307,7 @@ silent_tab:slider({ Name = "FOV Size", Flag = "FovSize", Min = 20, Max = 500, St
     Show = function() return ui.Flags.ShowFov == true end })
 silent_tab:toggle({ Name = "Wallcheck", Flag = "Wallcheck" })
 silent_tab:toggle({ Name = "Target Line", Flag = "Line" })
+silent_tab:toggle({ Name = "Prediction", Flag = "Predict" })
 
 local fly_tab = ui:tab("Fly")
 fly_tab:toggle({ Name = "Fly [bind: B]", Flag = "Fly" })
