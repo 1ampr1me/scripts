@@ -3,6 +3,10 @@
 
 local gc = loadstring(game:HttpGet("https://raw.githubusercontent.com/Interception-m/severe-gc-shit/refs/heads/main/sev_gc_shit.lua", true))()
 
+-- Shorter scan slices: gc scans yield often instead of holding the VM for ~150 ms
+gc.GraceMs = 20
+gc.SliceMs = 10
+
 type Inst = any
 
 type Grid = {
@@ -26,6 +30,7 @@ type State = {
     phantom_team: string?,
     lp_team: string?,
     enemies: { Inst },
+    keys: { [Inst]: number },
     next_teams: number,
     next_lp: number,
     next_enemies: number,
@@ -38,6 +43,7 @@ type State = {
     blocked: { [Inst]: boolean },
     next_vis: number,
     aim_pos: vector?,
+    aim_part: Inst?,
     track: { [number]: Track },
 }
 
@@ -149,6 +155,17 @@ local KEY_BIAS: number = 32768
 local BOX_SIZE: number = 64
 local CACHEABLE: { [string]: boolean } = { Part = true, MeshPart = true, UnionOperation = true }
 
+-- Classes that have Position/Description (doc: BasePart); anything else must not be indexed for them
+local BASE_PARTS = table.freeze({
+    Part = true,
+    MeshPart = true,
+    UnionOperation = true,
+    SpawnLocation = true,
+    CornerWedgePart = true,
+    TrussPart = true,
+    WedgePart = true,
+}) :: { [string]: boolean }
+
 local POS_AT: number = PRIM_POSITION - PRIM_ROTATION
 local FLAGS_AT: number = PRIM_FLAGS - PRIM_ROTATION
 local SIZE_AT: number = PRIM_SIZE - PRIM_ROTATION
@@ -176,6 +193,7 @@ local state: State = {
     phantom_team = nil,
     lp_team = nil,
     enemies = {},
+    keys = {},
     next_teams = 0,
     next_lp = 0,
     next_enemies = 0,
@@ -188,6 +206,7 @@ local state: State = {
     blocked = {},
     next_vis = 0,
     aim_pos = nil,
+    aim_part = nil,
     track = {},
 }
 
@@ -260,34 +279,62 @@ local function color_equals(value: any, target: vector): boolean
     return value.X == target.X and value.Y == target.Y and value.Z == target.Z
 end
 
--- Finds the Ghost/Phantom team folder names by matching the known team colors
+-- Returns "ghost" / "phantom" for the first part in the team folder whose Description color matches a known team color
+local function team_kind(team: Inst): string?
+    for _, character in children(team) do
+        local folder: Inst? = character:FindFirstChildOfClass("Folder")
+        if not folder then
+            continue
+        end
+
+        for _, item in children(folder) do
+            -- Description only exists on BasePart classes; indexing any other class throws
+            if not BASE_PARTS[item.ClassName] then
+                continue
+            end
+
+            local description: any = item.Description
+            if type(description) ~= "table" then
+                continue
+            end
+
+            local color: any = description.Color3
+            if color_equals(color, CONFIG.GHOST_COLOR) then
+                return "ghost"
+            elseif color_equals(color, CONFIG.PHANTOM_COLOR) then
+                return "phantom"
+            end
+        end
+    end
+    return nil
+end
+
+-- Finds the Ghost/Phantom team folder names by matching the known team colors (stops once both are found)
 local function detect_teams()
     local root: Inst? = ws:FindFirstChild("Players")
     if not root then
         return
     end
 
+    local ghost: string? = nil
+    local phantom: string? = nil
     for _, team in children(root) do
-        for _, character in children(team) do
-            local folder: Inst? = character:FindFirstChildOfClass("Folder")
-            if not folder then
-                continue
-            end
-
-            for _, item in children(folder) do
-                local description: any = item.Description
-                if type(description) ~= "table" then
-                    continue
-                end
-
-                local color: any = description.Color3
-                if color_equals(color, CONFIG.GHOST_COLOR) then
-                    state.ghost_team = team.Name
-                elseif color_equals(color, CONFIG.PHANTOM_COLOR) then
-                    state.phantom_team = team.Name
-                end
-            end
+        local kind: string? = team_kind(team)
+        if kind == "ghost" then
+            ghost = team.Name
+        elseif kind == "phantom" then
+            phantom = team.Name
         end
+        if ghost and phantom then
+            break
+        end
+    end
+
+    if ghost then
+        state.ghost_team = ghost
+    end
+    if phantom then
+        state.phantom_team = phantom
     end
 end
 
@@ -323,7 +370,7 @@ local function detect_lp_team(): string?
     return "Ghost"
 end
 
--- Enemy heads = character children that hold a BillboardGui (name tag)
+-- Enemy heads = BasePart children of a character that hold a BillboardGui (name tag)
 local function collect_heads(team_name: string): { Inst }
     local heads: { Inst } = {}
 
@@ -339,7 +386,8 @@ local function collect_heads(team_name: string): { Inst }
 
     for _, character in children(team) do
         for _, item in children(character) do
-            if item:FindFirstChildOfClass("BillboardGui") then
+            -- Class check first: it is cheap and keeps non-parts (no Position) out of the cache
+            if BASE_PARTS[item.ClassName] and item:FindFirstChildOfClass("BillboardGui") then
                 table.insert(heads, item)
             end
         end
@@ -897,6 +945,7 @@ local function refresh_teams(now: number)
             state.lp_team = team
             state.next_enemies = 0
             state.enemies = {}
+            state.keys = {}
             state.blocked = {}
         end
     end
@@ -951,7 +1000,18 @@ local function update()
         elseif state.lp_team == "Ghost" then
             enemy_team = state.phantom_team
         end
-        state.enemies = if enemy_team then collect_heads(enemy_team) else {}
+        local heads: { Inst } = if enemy_team then collect_heads(enemy_team) else {}
+        state.enemies = heads
+
+        -- Addresses are read once per rebuild instead of once per head per frame
+        local keys: { [Inst]: number } = {}
+        for _, head in heads do
+            local key: number? = address_of(head)
+            if key then
+                keys[head] = key
+            end
+        end
+        state.keys = keys
 
         -- Drop velocity records of enemies that are gone
         for key, rec in state.track do
@@ -1001,7 +1061,7 @@ local function update()
 
         -- With prediction on, velocity is tracked for every enemy (also hidden ones) so the history is ready when one becomes a target
         local head_pos: vector = head.Position
-        local head_key: number? = if flags.Predict then address_of(head) else nil
+        local head_key: number? = if flags.Predict then state.keys[head] else nil
         if head_key then
             track_velocity(head_key, head_pos, now)
         end
@@ -1041,8 +1101,9 @@ local function update()
     local rec: Track? = if best_key then state.track[best_key] else nil
     local aim: vector = if rec then predict(best_pos, rec.vel, part.Position) else best_pos
 
-    -- Remember the target so the Pre/Post events below can reapply it
+    -- Remember the target and the aim part so the Pre/Post events below can reapply it without lookups
     state.aim_pos = aim
+    state.aim_part = part
     apply_aim(part, aim)
 end
 
@@ -1057,9 +1118,8 @@ local function reapply_aim()
         return
     end
 
-    local cam: Inst? = ws.CurrentCamera
-    local part: Inst? = if cam then cam:FindFirstChild("Part") else nil
-    if not part then
+    local part: Inst? = state.aim_part
+    if not part or part.Parent == nil then
         return
     end
     apply_aim(part, target)
@@ -1200,6 +1260,11 @@ local fly_world_set = 0
 -- flight on/off (fly_on). With the menu toggle off the bind does nothing and flight is off.
 -- Camera and world are re-read every tick so a new round/server does not leave stale references.
 local function fly_tick()
+    -- Feature off and fully reset: nothing to read or restore, skip the key/world reads this frame
+    if not flags.Fly and not fly_on and not fly_set and not fly_was then
+        return
+    end
+
     local pressed = getpressedkeys()
     local bind_down = table.find(pressed, globals.key) ~= nil
     if bind_down and not fly_debounce then
@@ -1343,6 +1408,7 @@ table.insert(connections, run_service.Render:Connect(function()
 
     if flags.Silent then
         if flags.ShowFov then
+            -- Real signature in this build: (position, radius, color, opacity, segments, thickness)
             DrawingImmediate.Circle(
                 snap_mouse,
                 flags.FovSize,
@@ -1409,6 +1475,7 @@ end)
 globals.PF_Cleanup = function()
     running = false
     state.aim_pos = nil
+    state.aim_part = nil
     flags.Fly = false
     for _, c in connections do
         c:Disconnect()
