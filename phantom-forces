@@ -3,9 +3,10 @@
 
 local gc = loadstring(game:HttpGet("https://raw.githubusercontent.com/Interception-m/severe-gc-shit/refs/heads/main/sev_gc_shit.lua", true))()
 
--- Shorter scan slices: gc scans yield often instead of holding the VM for ~150 ms
-gc.GraceMs = 20
-gc.SliceMs = 10
+-- Short gc slices: the library yields after SliceMs of work
+gc.SliceMs = 6
+gc.GraceMs = 30
+gc.PageIndexMaxAge = 10
 
 type Inst = any
 
@@ -1127,42 +1128,20 @@ end
 
 -- GUN MODS ---------------------------------------------------------------------------------------
 
+local SAME = { SameType = true }
+
 -- Pause after the LAST click before the batch is applied (gc scans are slow, so clicks are collected first)
 local DEBOUNCE = 0.8
 
--- Keep re-reads this table every cycle, so the slider changes the value live
-local aimWalk = { aimwalkspeedmult = 2 }
-
--- Each entry in `sets` is one gc.set call; `recoil` features zero the gun recoil sub-tables instead
--- `slider` features re-apply every 1 s so the slider stays live
-local features = {
-    { name = "Unlock guns + attachments", sets = {
-        { unlockrank = 0 }, { unlockkills = 0 }, { unlockkils = 0 },
-        { hideunlessowned = false }, { exclusiveunlock = false },
-    } },
-    { name = "No recoil", recoil = true, sets = {} },
-    { name = "No spread", sets = { { hipfirespread = 0 }, { hipfirestability = 20, hipfirespreadrecover = 100 } } },
-    { name = "Instant reload", sets = { { timescale = 0 } } },
-    { name = "Instant equip", sets = { { equiptime = 0, unequiptime = 0, equipspeed = 100, unequipspeed = 100 } } },
-    { name = "Fast ADS", sets = { { aimspeed = 100 }, { unaimspeed = 100, magnifyspeed = 100, unmagnifyspeed = 100 } } },
-    { name = "No sway", sets = { { idleswayampaimmult = 0, idleswayamphipmult = 0 }, { nosway = true } } },
-    { name = "Aim walk speed", sets = { aimWalk }, slider = true },
-}
-
-local byName = {}
-for _, f in features do byName[f.name] = f end
-
-local running = true
-local applying = false
--- pending[feature] = desired state; f.on = state actually applied via gc
-local pending = {}
-local lastChange = 0
-
-local function onToggle(value, flag)
-    local f = byName[flag]
-    if not f then return end
-    pending[f] = value
-    lastChange = clock()
+-- Cache of gc.find results (shared between features, refreshed every 10 s; 1 s while empty)
+local listCache = {}
+local function getList(anchor)
+    local key = table.concat(anchor, ",")
+    local c = listCache[key]
+    if c and clock() < c.exp then return c.list end
+    local list = gc.find(anchor)
+    listCache[key] = { list = list, exp = clock() + (#list == 0 and 1 or 10) }
+    return list
 end
 
 -- Zero every number/vector inside a remote table (recursive), remembering the originals for undo
@@ -1193,58 +1172,246 @@ local function zeroTable(t, depth, saved, seen)
         for k, v in prev do
             if rec.prev[k] == nil then rec.prev[k] = v end
         end
-        gc.setmany(t, zeros, { SameType = true })
+        gc.setmany(t, zeros, SAME)
     end
 end
 
 local function restore(saved)
+    local n = 0
     for _, rec in saved do
-        gc.setmany(rec.t, rec.prev, { SameType = true })
+        gc.setmany(rec.t, rec.prev, SAME)
+        n += 1
+        if n % 15 == 0 then task.wait() end
     end
 end
 
-local function enable(f)
-    f.undos = {}
-    local keep = f.slider and 1 or 5
-    for _, values in f.sets do
-        local _, _, _, undo = gc.set(values, { Keep = keep })
-        table.insert(f.undos, undo)
-    end
-    if f.recoil then
-        f.saved = {}
-        f.nextPass = 0
-    end
-end
-
-local function disable(f)
-    if f.undos then
-        for _, undo in f.undos do undo() end
-        f.undos = nil
-    end
-    if f.saved then
-        restore(f.saved)
-        f.saved = nil
+-- Pass features skip gun tables that were already handled and re-verify everything once per 60 s
+local function resetDone(cf)
+    local now = clock()
+    if now >= (cf.fullAt or 0) then
+        cf.done = {}
+        cf.fullAt = now + 60
     end
 end
 
 -- Gun data tables hold a `recoil` sub-table of 16 spring tables; rescan to catch new guns
 local function recoilPass(cf)
+    resetDone(cf)
     local seen, n, found = {}, 0, 0
-    for _, t in gc.find({ "recoil", "hipfirespread" }) do
+    for _, t in getList({ "recoil", "hipfirespread" }) do
         found += 1
-        local sub = t.recoil
-        if gc.isremote(sub) and gc.typeof(sub) == "table" then
-            for k, v in sub do
-                if gc.isremote(v) and gc.typeof(v) == "table" and not string.find(tostring(k), "Recovery") then
-                    zeroTable(v, 3, cf.saved, seen)
+        local a = gc.address(t)
+        if a and not cf.done[a] then
+            cf.done[a] = true
+            local sub = t.recoil
+            if gc.isremote(sub) and gc.typeof(sub) == "table" then
+                for k, v in sub do
+                    if gc.isremote(v) and gc.typeof(v) == "table" and not string.find(tostring(k), "Recovery") then
+                        zeroTable(v, 3, cf.saved, seen)
+                    end
                 end
             end
+            n += 1
+            if n % 2 == 0 then task.wait() end
         end
-        n += 1
-        if n % 20 == 0 then task.wait() end
     end
     -- nothing found (gc busy / guns not loaded yet) -> retry soon instead of waiting 10 s
     cf.nextPass = clock() + (found == 0 and 1 or 10)
+end
+
+-- "At least" sliders: value = max(original, slider). Idempotent, originals are remembered per table for undo.
+-- A table is rewritten only when the slider changed or every 5 s
+local function atleastPass(f)
+    local A = f.atleast
+    local x = f.store[A.flag]
+    local now = clock()
+    local n = 0
+    for _, t in getList(A.anchor) do
+        local addr = gc.address(t)
+        if addr then
+            local rec = f.saved[addr]
+            if not rec then
+                local cur = gc.getmany(t, A.keys)
+                if cur then
+                    rec = { t = t, prev = {} }
+                    for k, v in cur do
+                        if type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge then rec.prev[k] = v end
+                    end
+                    f.saved[addr] = rec
+                end
+            end
+            if rec and (rec.x ~= x or now >= (rec.due or 0)) then
+                local vals = {}
+                for k, v in rec.prev do vals[k] = v > x and v or x end
+                gc.setmany(t, vals, SAME)
+                rec.x = x
+                rec.due = now + 5
+                n += 1
+                if n % 10 == 0 then task.wait() end
+            end
+        end
+    end
+    f.nextPass = clock() + 1
+end
+
+local function mkAtLeast(name, keys, anchor, sl)
+    return {
+        name = name,
+        store = { [sl.Flag] = sl.Default },
+        slider = sl,
+        atleast = { keys = keys, anchor = anchor, flag = sl.Flag },
+        pass = atleastPass,
+    }
+end
+
+-- Keep re-reads this table every cycle, so the slider changes the value live
+local aimWalk = { aimwalkspeedmult = 2 }
+
+-- Each entry in `sets` is one tracked set (keys -> values); features with `pass` scan/write tables themselves.
+-- `live` features check their slider every 0.5 s and rewrite immediately when it changes
+local features = {
+    { name = "Unlock guns + attachments", default = true, sets = {
+        { unlockrank = 0 }, { unlockkills = 0 }, { unlockkils = 0 },
+        { hideunlessowned = false }, { exclusiveunlock = false },
+    } },
+    { name = "No recoil", pass = recoilPass, sets = { { aimkickmult = 0 }, { recoildelay = 0 } } },
+    -- crossexpansion = 0 keeps the crosshair static, so it looks like there is no spread
+    { name = "No spread", sets = {
+        { hipfirespread = 0 }, { hipfirestability = 20, hipfirespreadrecover = 100 },
+        { spread = 0 }, { crossexpansion = 0 },
+    } },
+    { name = "Instant reload", sets = { { timescale = 0 } } },
+    { name = "Instant equip", sets = { { equiptime = 0, unequiptime = 0, equipspeed = 100, unequipspeed = 100 } } },
+    -- aimspeed alone also matches altaimdata entries (alt sights)
+    { name = "Fast ADS", sets = { { aimspeed = 100 }, { unaimspeed = 100, magnifyspeed = 100, unmagnifyspeed = 100 } } },
+    { name = "No sway", sets = {
+        { idleswayampaimmult = 0, idleswayamphipmult = 0 }, { nosway = true },
+        { walkswayampaimmult = 0, walkswayamphipmult = 0, walkswayrotaimmult = 0, walkswayrothipmult = 0 },
+        { idleswaycyclespeed = 0 }, { swayamp = 0 }, { breathspeed = 0 },
+    } },
+    -- aimwalkspeedmult is the fraction of walk speed while aiming (originals 0.25-0.9)
+    { name = "Aim walk speed", sets = { aimWalk }, live = true, store = aimWalk,
+        slider = { Name = "AIM WALK SPEED", Flag = "aimwalkspeedmult", Min = 1, Max = 4, Step = 0.1, Suffix = "x", Default = 2 } },
+
+    mkAtLeast("Mag size", { "magsize" }, { "magsize", "hipfirespread" },
+        { Name = "MAG SIZE", Flag = "magsizemin", Min = 1, Max = 500, Step = 1, Default = 100 }),
+    mkAtLeast("Spare ammo", { "sparerounds" }, { "sparerounds", "magsize" },
+        { Name = "SPARE AMMO", Flag = "sparemin", Min = 30, Max = 2000, Step = 10, Default = 500 }),
+    mkAtLeast("Walk speed", { "walkspeed" }, { "walkspeed", "hipfirespread" },
+        { Name = "WALK SPEED", Flag = "walkspeedmin", Min = 6, Max = 30, Step = 0.5, Default = 16 }),
+}
+
+local byName = {}
+for _, f in features do byName[f.name] = f end
+
+local running = true
+local applying = false
+-- pending[feature] = desired state; f.on = state actually applied
+local pending = {}
+local lastChange = 0
+
+local function onToggle(value, flag)
+    local f = byName[flag]
+    if not f then return end
+    pending[f] = value
+    lastChange = clock()
+end
+
+-- Tracked sets: one worker walks them, writes in small chunks with yields
+local entries = {}
+
+local function sigOf(e)
+    local s = {}
+    for i, k in e.keys do s[i] = tostring(e.values[k]) end
+    return table.concat(s, "|")
+end
+
+local function processEntry(e)
+    local now = clock()
+    e.nextCheck = now + (e.live and 0.5 or 5)
+
+    for _, t in getList(e.keys) do
+        local addr = gc.address(t)
+        if addr and not e.seen[addr] then
+            e.seen[addr] = true
+            local okP, prev = pcall(gc.getmany, t, e.keys)
+            e.tracked[#e.tracked + 1] = { t = t, addr = addr, prev = okP and prev or nil }
+        end
+    end
+
+    local sig = sigOf(e)
+    local full = now >= e.nextFull
+    if full then e.nextFull = now + 5 end
+
+    local dead = false
+    local n = 0
+    for _, r in e.tracked do
+        if not e.alive then return end
+        if full or r.sig ~= sig then
+            local ok, w, why = pcall(gc.setmany, r.t, e.values, SAME)
+            if ok and w == nil and string.find(tostring(why), "no longer", 1, true) then
+                r.dead = true
+                dead = true
+            elseif ok then
+                r.sig = sig
+            end
+            n += 1
+            if n % 15 == 0 then task.wait() end
+        end
+    end
+
+    if dead and e.alive then
+        local keep = {}
+        for _, r in e.tracked do
+            if r.dead then e.seen[r.addr] = nil else keep[#keep + 1] = r end
+        end
+        e.tracked = keep
+    end
+end
+
+local function dropEntry(e)
+    e.alive = false
+    local i = table.find(entries, e)
+    if i then table.remove(entries, i) end
+    local n = 0
+    for _, r in e.tracked do
+        if r.prev then pcall(gc.setmany, r.t, r.prev, SAME) end
+        n += 1
+        if n % 15 == 0 then task.wait() end
+    end
+    e.tracked = {}
+end
+
+local function startPass(f)
+    f.saved = {}
+    f.done = {}
+    f.fullAt = 0
+    f.nextPass = 0
+end
+
+local function enableSets(f)
+    if not f.sets or #f.sets == 0 then return end
+    f.entries = {}
+    for _, values in f.sets do
+        local keys = {}
+        for k in values do keys[#keys + 1] = k end
+        local e = { values = values, keys = keys, live = f.live, tracked = {}, seen = {}, alive = true, nextCheck = 0, nextFull = 0 }
+        f.entries[#f.entries + 1] = e
+        entries[#entries + 1] = e
+    end
+end
+
+local function disable(f)
+    if f.entries then
+        local list = f.entries
+        f.entries = nil
+        for _, e in list do dropEntry(e) end
+    end
+    if f.saved then
+        local s = f.saved
+        f.saved = nil
+        restore(s)
+    end
 end
 
 -- FLY --------------------------------------------------------------------------------------------
@@ -1356,11 +1523,12 @@ local ui: Inst = UI.new({
 })
 
 local gun_tab = ui:tab("Gun mods")
-for i, f in features do
-    gun_tab:toggle({ Name = f.name, Flag = f.name, Default = i == 1, OnChange = onToggle })
+for _, f in features do
+    gun_tab:toggle({ Name = f.name, Flag = f.name, Default = f.default == true, OnChange = onToggle })
     if f.slider then
-        gun_tab:slider({ Name = "AIM WALK MULT", Flag = "aimwalkspeedmult", Store = aimWalk,
-            Min = 1, Max = 4, Step = 0.1, Suffix = "x", Default = 2,
+        local s = f.slider
+        gun_tab:slider({ Name = s.Name, Flag = s.Flag, Store = f.store,
+            Min = s.Min, Max = s.Max, Step = s.Step, Suffix = s.Suffix, Default = s.Default,
             Show = function() return ui.Flags[f.name] == true end })
     end
 end
@@ -1380,8 +1548,10 @@ fly_tab:slider({ Name = "FLY SPEED", Flag = "maxspeed", Store = globals,
     Min = 20, Max = 50, Step = 1, Default = 50,
     Show = function() return ui.Flags.Fly == true end })
 
--- "Unlock guns + attachments" is on by default: queue it for the first batch
-pending[features[1]] = true
+-- Features that are on by default are queued for the first batch
+for _, f in features do
+    if f.default then pending[f] = true end
+end
 lastChange = 0
 
 local connections = {}
@@ -1430,21 +1600,23 @@ table.insert(connections, run_service.Render:Connect(function()
     ui:render()
 end))
 
--- Worker: waits until clicks stop for DEBOUNCE seconds, then applies the whole batch in one pass
+-- Worker: waits until clicks stop for DEBOUNCE seconds, then applies the whole batch; then services tracked sets and passes
 task.spawn(function()
     while running do
         if next(pending) and clock() - lastChange >= DEBOUNCE then
             local batch = pending
             pending = {}
             applying = true
-            -- recoil first and scanned right away, before the Keep loops of other features start loading gc
+            -- pass features first and scanned right away, before the tracked sets start loading gc
             for _, f in features do
                 local want = batch[f]
-                if f.recoil and want ~= nil and want ~= (f.on == true) then
+                if f.pass and want ~= nil and want ~= (f.on == true) then
                     f.on = want
                     if want then
-                        enable(f)
-                        recoilPass(f)
+                        startPass(f)
+                        local ok = pcall(f.pass, f)
+                        if not ok then f.nextPass = clock() + 5 end
+                        enableSets(f)
                     else
                         disable(f)
                     end
@@ -1453,17 +1625,28 @@ task.spawn(function()
             for _, f in features do
                 local want = batch[f]
                 -- on->off->on within the window is a net no-op, skipped here
-                if not f.recoil and want ~= nil and want ~= (f.on == true) then
+                if not f.pass and want ~= nil and want ~= (f.on == true) then
                     f.on = want
-                    if want then enable(f) else disable(f) end
+                    if want then enableSets(f) else disable(f) end
                 end
             end
             applying = false
         end
 
         for _, cf in features do
-            if cf.on and cf.saved and clock() >= cf.nextPass then
-                recoilPass(cf)
+            if cf.pass and cf.on and cf.saved and clock() >= cf.nextPass then
+                local ok = pcall(cf.pass, cf)
+                if not ok then cf.nextPass = clock() + 5 end
+            end
+        end
+
+        if #entries > 0 then
+            for _, e in table.clone(entries) do
+                if running and e.alive and clock() >= e.nextCheck then
+                    local ok = pcall(processEntry, e)
+                    if not ok then e.nextCheck = clock() + 5 end
+                    task.wait()
+                end
             end
         end
 
@@ -1488,10 +1671,9 @@ globals.PF_Cleanup = function()
         fly_set = false
     end
     ui:destroy()
-    for _, f in features do
-        if f.undos then
-            for _, undo in f.undos do undo() end
+    task.spawn(function()
+        for _, f in features do
+            if f.on then pcall(disable, f) end
         end
-        if f.saved then restore(f.saved) end
-    end
+    end)
 end
