@@ -1295,8 +1295,6 @@ local features = {
 
     mkAtLeast("Mag size", { "magsize" }, { "magsize", "hipfirespread" },
         { Name = "MAG SIZE", Flag = "magsizemin", Min = 1, Max = 500, Step = 1, Default = 100 }),
-    mkAtLeast("Spare ammo", { "sparerounds" }, { "sparerounds", "magsize" },
-        { Name = "SPARE AMMO", Flag = "sparemin", Min = 30, Max = 2000, Step = 10, Default = 500 }),
     mkAtLeast("Walk speed", { "walkspeed" }, { "walkspeed", "hipfirespread" },
         { Name = "WALK SPEED", Flag = "walkspeedmin", Min = 6, Max = 30, Step = 0.5, Default = 16 }),
 }
