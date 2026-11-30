@@ -229,6 +229,19 @@ local EMPTY_LINES: { vector } = {}
 local snap_center: vector = vector.create(0, 0, 0)
 local snap_lines: { vector } = EMPTY_LINES
 
+-- Silent aim activation bind (menu dropdown keeps exactly one selected)
+local bind = { Lmb = true, Rmb = false, Always = false }
+
+local function aim_held(): boolean
+    if bind.Always then
+        return true
+    end
+    if bind.Rmb then
+        return isrightpressed()
+    end
+    return isleftpressed()
+end
+
 -- False once the script is re-executed, which stops the old loops
 local function alive(): boolean
     return globals.PFSilentAimRun == run_id
@@ -1094,7 +1107,7 @@ local function update()
     snap_center = mouse
     snap_lines = if best_screen then { best_screen } else EMPTY_LINES
 
-    if not best_pos or not isleftpressed() then
+    if not best_pos or not aim_held() then
         return
     end
 
@@ -1115,7 +1128,7 @@ local function reapply_aim()
     end
 
     local target: vector? = state.aim_pos
-    if not target or not isleftpressed() then
+    if not target or not aim_held() then
         return
     end
 
@@ -1293,8 +1306,6 @@ local features = {
     { name = "Aim walk speed", sets = { aimWalk }, live = true, store = aimWalk,
         slider = { Name = "AIM WALK SPEED", Flag = "aimwalkspeedmult", Min = 1, Max = 4, Step = 0.1, Suffix = "x", Default = 2 } },
 
-    mkAtLeast("Mag size", { "magsize" }, { "magsize", "hipfirespread" },
-        { Name = "MAG SIZE", Flag = "magsizemin", Min = 1, Max = 500, Step = 1, Default = 100 }),
     mkAtLeast("Walk speed", { "walkspeed" }, { "walkspeed", "hipfirespread" },
         { Name = "WALK SPEED", Flag = "walkspeedmin", Min = 6, Max = 30, Step = 0.5, Default = 16 }),
 }
@@ -1533,6 +1544,16 @@ end
 
 local silent_tab = ui:tab("Silent")
 silent_tab:toggle({ Name = "Silent Aim", Flag = "Silent" })
+silent_tab:dropdown({ Name = "Aim bind", Store = bind,
+    Items = {
+        { Name = "LMB", Flag = "Lmb" },
+        { Name = "RMB", Flag = "Rmb" },
+        { Name = "Always", Flag = "Always" },
+    },
+    -- radio behavior: the clicked item becomes the only selected one
+    OnChange = function(flag)
+        bind.Lmb, bind.Rmb, bind.Always = flag == "Lmb", flag == "Rmb", flag == "Always"
+    end })
 silent_tab:toggle({ Name = "FOV Circle", Flag = "ShowFov" })
 silent_tab:slider({ Name = "FOV Size", Flag = "FovSize", Min = 20, Max = 500, Step = 5, Suffix = "px",
     Show = function() return ui.Flags.ShowFov == true end })
