@@ -1283,7 +1283,7 @@ local aimWalk = { aimwalkspeedmult = 2 }
 -- Each entry in `sets` is one tracked set (keys -> values); features with `pass` scan/write tables themselves.
 -- `live` features check their slider every 0.5 s and rewrite immediately when it changes
 local features = {
-    { name = "Unlock guns + attachments", default = true, sets = {
+    { name = "Unlock guns + attachments", default = false, sets = {
         { unlockrank = 0 }, { unlockkills = 0 }, { unlockkils = 0 },
         { hideunlessowned = false }, { exclusiveunlock = false },
     } },
